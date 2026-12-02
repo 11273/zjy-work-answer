@@ -7,14 +7,18 @@
 import base64
 import json
 import logging
+import math
 import random
 import time
 from datetime import timedelta, datetime
-from urllib.parse import quote
+from tempfile import SpooledTemporaryFile
+from urllib.parse import quote, urlsplit, urlunsplit
 
+import requests
 from Crypto.Cipher import AES
 from Crypto.Hash import MD5
 from Crypto.Util.Padding import pad
+from mutagen.mp3 import MP3
 from ZJYMain.audio_utils import time_to_seconds
 from ZJYMain.resources import ResourceUnavailable, file_metadata, metadata_duration, metadata_pages
 
@@ -31,7 +35,7 @@ headers = {
 BASE_URL = 'https://zjy2.icve.com.cn/prod-api'
 
 # 获取学习课程列表
-GET_LEARNNING_COURSE_LIST = BASE_URL + '/spoc/courseInfoStudent/myCourseList'
+GET_LEARNNING_COURSE_LIST = BASE_URL + '/spoc/courseInfoStudent/myCourseListNew'
 
 # 获取内容资源列表 fast
 GET_STUDENT_TEACH_DATE_FAST = BASE_URL + '/spoc/courseFaceTeachActivity/getStudentTeachDate'
@@ -57,34 +61,62 @@ is_fast = False
 
 
 # 1.获取所有课程
+def _paged_rows(session, url, params=None):
+    rows, seen = [], set()
+    for page in range(1, 1001):
+        query = dict(params or {}, pageNum=page, pageSize=100)
+        result = session.get(url=url, headers=headers, params=query, timeout=(10, 30))
+        result.raise_for_status()
+        payload = result.json()
+        if not isinstance(payload, dict) or payload.get('code') not in (200, '200'):
+            raise RuntimeError('获取课程或活动列表失败，请检查网络或重新登录')
+        batch = payload.get('rows')
+        if not isinstance(batch, list):
+            raise RuntimeError('课程或活动列表格式错误')
+        total = payload.get('total')
+        total = int(total) if total is not None else None
+        added = 0
+        for row in batch:
+            key = row.get('id') or json.dumps(row, sort_keys=True, ensure_ascii=False)
+            if key not in seen:
+                rows.append(row)
+                seen.add(key)
+                added += 1
+        if total is not None and len(rows) >= total:
+            return {'rows': rows, 'total': len(rows)}
+        if not batch:
+            if total is not None and len(rows) < total:
+                raise RuntimeError('分页提前结束，未获取完整列表')
+            return {'rows': rows, 'total': len(rows)}
+        if not added:
+            raise RuntimeError('分页未前进，未获取完整列表')
+    raise RuntimeError('分页数量超出限制')
+
+
 def get_learnning_course_list(session):
-    data = {
-        'pageNum': 1,
-        'pageSize': 1000
-    }
-    result = session.get(url=GET_LEARNNING_COURSE_LIST, headers=headers, params=data)
-    return result.json()
+    # 与官网新旧界面共同使用的列表接口一致，旧接口会漏掉迁移课程。
+    return _paged_rows(session, GET_LEARNNING_COURSE_LIST)
 
 
 # 2.得到资源列表 fast
-def get_process_list_fast(session, course_id, course_info_id, open_class_id):
+def get_process_list_fast(session, course_id, course_info_id, open_class_id, start_date=None):
     # 获取结束时间（今天+1天）
     end_date = datetime.now() + timedelta(days=1)
-    # 获取开始时间（结束时间-365天）
-    start_date = end_date - timedelta(days=365)
+    # 历史学期仍可能在进行中，不能只查最近一年。
+    try:
+        start_date = datetime.strptime(str(start_date)[:10], '%Y-%m-%d').strftime('%Y-%m-%d')
+    except ValueError:
+        start_date = '1970-01-01'
     data = {
         "courseId": course_id,
         "courseInfoId": course_info_id,
         "classId": open_class_id,
-        "startDate": start_date.strftime("%Y-%m-%d"),
+        "startDate": start_date,
         "endDate": end_date.strftime("%Y-%m-%d"),
-        "pageNum": 1,
-        "pageSize": 1000,
         "teachType": 1
     }
 
-    result = session.get(url=GET_STUDENT_TEACH_DATE_FAST, params=data, headers=headers)
-    return result.json()
+    return _paged_rows(session, GET_STUDENT_TEACH_DATE_FAST, data)
 
 
 # 2.得到一级目录
@@ -100,7 +132,7 @@ def get_process_list(session, course_id, course_info_id, open_class_id, parent_i
             "requireType": "2"
         }
 
-        result = session.get(url=GET_PROCESS_LIST_FAST, params=data, headers=headers)
+        result = session.get(url=GET_PROCESS_LIST_FAST, params=data, headers=headers, timeout=(10, 30))
     else:
         data = {
             'courseId': course_id,
@@ -110,7 +142,8 @@ def get_process_list(session, course_id, course_info_id, open_class_id, parent_i
             "classId": open_class_id
         }
 
-        result = session.get(url=GET_PROCESS_LIST, params=data, headers=headers)
+        result = session.get(url=GET_PROCESS_LIST, params=data, headers=headers, timeout=(10, 30))
+    result.raise_for_status()
     return result.json()
 
 
@@ -127,9 +160,12 @@ def stu_process_cell_log(session, course_info_id, class_id, study_time, source_i
     :param total_num: 资源总页数 / 总时长
     :return: 服务端返回的提示信息，失败时返回 None
     """
-    valid_total = isinstance(total_num, int) and not isinstance(total_num, bool) and total_num > 0
-    if not course_info_id or not class_id or not source_id or not valid_total:
-        logging.error("提交参数缺少课程、班级、资源 ID 或有效资源总量")
+    valid_total = (isinstance(total_num, (int, float)) and not isinstance(total_num, bool)
+                   and math.isfinite(total_num) and total_num > 0)
+    valid_time = (isinstance(study_time, (int, float)) and not isinstance(study_time, bool)
+                  and math.isfinite(study_time) and study_time > 0)
+    if not course_info_id or not class_id or not source_id or not valid_total or not valid_time:
+        logging.error("提交参数缺少课程、班级、资源 ID、有效资源总量或学习时长")
         return None
     data = {
         "courseInfoId": course_info_id,
@@ -153,22 +189,19 @@ def stu_process_cell_log(session, course_info_id, class_id, study_time, source_i
         return base64.b64encode(encrypted_data).decode()
 
     param = {"param": quote(encrypt_data(data))}
-    urls = [STU_PROCESS_CELL_LOG_FAST, STU_PROCESS_CELL_LOG] if is_fast else [STU_PROCESS_CELL_LOG]
-    for index, url in enumerate(urls):
-        try:
-            result = session.post(url=url, json=param, headers=headers, timeout=(10, 30))
-            result.raise_for_status()
-            resp = result.json()
-            if isinstance(resp, dict) and resp.get('code') in (200, '200'):
-                return resp.get('msg') or '操作成功'
-            reason = (resp.get('msg') or '业务请求失败') if isinstance(resp, dict) else '响应格式错误'
-        except Exception as error:
-            # 异常文本或完整响应可能包含凭据，只记录异常类型。
-            reason = type(error).__name__
-        if index + 1 < len(urls):
-            logging.warning("快速课程接口提交失败(%s)，尝试标准接口", reason)
-        else:
-            logging.error("提交学习记录失败: %s", reason)
+    # 快速课程使用 activityId，标准课程使用课件 ID；真实平台不接受混用。
+    # 请求失败时保留失败状态，不向不兼容接口重发，也不重复累计学习时长。
+    url = STU_PROCESS_CELL_LOG_FAST if is_fast else STU_PROCESS_CELL_LOG
+    try:
+        result = session.post(url=url, json=param, headers=headers, timeout=(10, 30))
+        result.raise_for_status()
+        resp = result.json()
+        if isinstance(resp, dict) and resp.get('code') in (200, '200'):
+            return resp.get('msg') or '操作成功'
+        reason = (resp.get('msg') or '业务请求失败') if isinstance(resp, dict) else '响应格式错误'
+    except Exception as error:
+        reason = type(error).__name__
+    logging.error('%s课程提交学习记录失败：%s，请检查后重试', '快速' if is_fast else '标准', reason)
     return None
 
 
@@ -231,6 +264,40 @@ def get_media_duration_seconds(session, info):
         seconds = time_to_seconds(args.get('duration'))
         if seconds > 0:
             return seconds
+    # 老音频在元数据和转码服务中均返回零时，读取实际 MP3 文件头和帧信息。
+    url = metadata.get('ossGenUrl') or metadata.get('ossOriUrl') or metadata.get('url')
+    audio_type = str(info.get('fileType') or '').lower() in {'audio', 'mp3', 'wav', 'wma', 'm4a', 'aac', 'flac', 'ogg'}
+    if isinstance(url, str) and url.startswith(('https://', 'http://')) and (audio_type or '.mp3' in url.split('?')[0].lower()):
+        # 与官网播放器一致：ICVE 转码链接是目录，实际文件位于 /file.mp3。
+        parts = urlsplit(url)
+        if metadata.get('ossGenUrl') and parts.hostname == 'file.icve.com.cn' and not parts.path.endswith('/file.mp3'):
+            url = urlunsplit(parts._replace(path=parts.path.rstrip('/') + '/file.mp3'))
+        return get_mp3_file_duration(url)
+    return None
+
+
+def get_mp3_file_duration(url):
+    limit = 50 * 1024 * 1024
+    try:
+        # CDN 请求不携带登录 session 的 Authorization。
+        with requests.get(url, stream=True, headers=headers, timeout=(10, 30)) as response:
+            response.raise_for_status()
+            if int(response.headers.get('Content-Length', 0)) > limit:
+                raise ResourceUnavailable('音频文件超过解析大小限制')
+            with SpooledTemporaryFile(max_size=1024 * 1024) as media:
+                size = 0
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ResourceUnavailable('音频文件超过解析大小限制')
+                    media.write(chunk)
+                media.seek(0)
+                parsed = MP3(media)
+                seconds = parsed.info.length
+                if not parsed.info.sketchy and math.isfinite(seconds) and seconds > 0:
+                    return seconds
+    except Exception as error:
+        logging.warning('读取实际音频时长失败：%s', type(error).__name__)
     return None
 
 
@@ -239,7 +306,7 @@ def get_video_duration_seconds(session, info):
     return get_media_duration_seconds(session, info)
 
 
-def study_record(session, info, class_id):
+def study_record(session, info, class_id, dry_run=False):
     """
     根据资源类型提交单条学习记录。
 
@@ -272,7 +339,7 @@ def study_record(session, info, class_id):
             total_num = get_media_duration_seconds(session, info)
             if total_num is None:
                 raise ResourceUnavailable('平台未提供有效的音视频时长')
-            study_time = total_num + random.randint(12, 22)
+            study_time = math.ceil(total_num) + random.randint(12, 22)
         else:
             logging.info("跳过不支持的资源类型 %s：%s", file_type, name)
             return None
@@ -280,6 +347,9 @@ def study_record(session, info, class_id):
         logging.warning("跳过 %s：%s，本次不提交进度，待元数据就绪后重试", name, error)
         return None
 
+    if dry_run:
+        logging.info('只读检查：%s | 资源总量 %s | 当前进度 %s%%', name, total_num, info.get('speed', '未知'))
+        return True
     time.sleep(random.randint(5, 10))
     message = stu_process_cell_log(session, course_info_id, class_id, study_time, course_id, total_num)
     if message is None:
@@ -290,38 +360,43 @@ def study_record(session, info, class_id):
     return True
 
 
-def _study_stats():
-    return {'submitted': 0, 'skipped': 0, 'failed': 0}
+def _study_stats(dry_run=False):
+    stats = {'submitted': 0, 'skipped': 0, 'failed': 0}
+    if dry_run:
+        stats['checked'] = 0
+    return stats
 
 
-def _process_resource(session, info, class_id, stats):
+def _process_resource(session, info, class_id, stats, dry_run=False):
     try:
-        result = study_record(session, info, class_id)
+        result = study_record(session, info, class_id, dry_run=dry_run)
     except Exception as error:
         logging.error("处理资源失败: %s", type(error).__name__)
         stats['failed'] += 1
         return
     if result is True:
-        stats['submitted'] += 1
+        key = 'checked' if dry_run else 'submitted'
+        stats[key] = stats.get(key, 0) + 1
     elif result is None:
         stats['skipped'] += 1
     else:
         stats['failed'] += 1
 
 
-def process_standard_course(session, i, stats=None):
+def process_standard_course(session, i, stats=None, dry_run=False):
     """处理标准课程"""
     stats = stats if stats is not None else _study_stats()
     # 一级目录
     moduleList1 = get_process_list(session, i['courseId'], i['courseInfoId'], i['classId'], 0, 1)
 
     for j in moduleList1:
-        if j['speed'] == 100:
+        if j['speed'] == 100 and not dry_run:
             logging.info("\t%s 课程已刷进度 100", j['name'])
             continue
         logging.info("\t%s", j['name'])
         # 二级目录
-        time.sleep(random.uniform(0.5, 1))
+        if not dry_run:
+            time.sleep(random.uniform(0.5, 1))
         moduleList2 = get_process_list(session, i['courseId'], i['courseInfoId'], i['classId'], j['id'], 2)
         for k in moduleList2:
             # time.sleep(random.uniform(0.5, 1))
@@ -330,36 +405,36 @@ def process_standard_course(session, i, stats=None):
             moduleList3 = get_process_list(session, i['courseId'], i['courseInfoId'], i['classId'], k['id'], 3)
             for m in moduleList3:
                 # time.sleep(random.uniform(0.5, 1))
-                if m['speed'] == 100:
+                if m['speed'] == 100 and not dry_run:
                     logging.info("\t\t\t%s 课程已刷进度 100", m['name'])
                     continue
                 logging.info("\t\t\t\t%s", m['name'])
                 # 如果只有三级目录
                 if not m.get('children') or not len(m.get('children', [])):
                     # 如果课程完成-不刷课
-                    if m['speed'] == 100:
+                    if m['speed'] == 100 and not dry_run:
                         logging.info("\t\t\t\t\t%s 课程已刷进度 100%", m['name'])
                         continue
                     # 将信息拿去刷课
-                    _process_resource(session, m, i['classId'], stats)
+                    _process_resource(session, m, i['classId'], stats, dry_run=dry_run)
                 # 四级目录(最终)
                 else:
                     for n in m.get('children', []):
                         # time.sleep(random.uniform(1, 1.5))
                         # 如果课程完成-不刷课
-                        if n['speed'] == 100:
+                        if n['speed'] == 100 and not dry_run:
                             logging.info("\t\t\t\t\t%s 课程已刷进度 100", n['name'])
                             continue
                         # 将信息拿去刷课
 
-                        _process_resource(session, n, i['classId'], stats)
+                        _process_resource(session, n, i['classId'], stats, dry_run=dry_run)
     return stats
 
 
-def process_fast_course(session, i, stats=None):
+def process_fast_course(session, i, stats=None, dry_run=False):
     """处理快速课程"""
     stats = stats if stats is not None else _study_stats()
-    moduleList1 = get_process_list_fast(session, i['courseId'], i['courseInfoId'], i['classId'])
+    moduleList1 = get_process_list_fast(session, i['courseId'], i['courseInfoId'], i['classId'], i.get('startTime'))
     for k in moduleList1.get('rows', []):
         # time.sleep(random.uniform(0.5, 1))
         logging.info("\t\t%s %s 活动: %s", k['dateStr'], k['name'], k['num'])
@@ -368,22 +443,22 @@ def process_fast_course(session, i, stats=None):
                                        k['dateStr'])
         for m in moduleList2.get('data', []):
             # time.sleep(random.uniform(0.5, 1))
-            if m['speed'] == 100:
+            if m['speed'] == 100 and not dry_run:
                 logging.info("\t\t\t%s 课程已刷进度 100", m['title'])
                 continue
             logging.info("\t\t\t\t%s", m['title'])
             # 如果课程完成-不刷课
-            if m['speed'] == 100:
+            if m['speed'] == 100 and not dry_run:
                 logging.info("\t\t\t\t\t%s 课程已刷进度 100%", m['title'])
                 continue
             # 将信息拿去刷课
-            _process_resource(session, m, i['classId'], stats)
+            _process_resource(session, m, i['classId'], stats, dry_run=dry_run)
     return stats
 
 
-def start(session, jump_content):
+def start(session, jump_content, dry_run=False):
     global is_fast
-    stats = _study_stats()
+    stats = _study_stats(dry_run)
     separator = "*" * 40
     logger.info(separator)
     logger.info(f"运行信息")
@@ -402,9 +477,10 @@ def start(session, jump_content):
     for i in course['rows']:
         logging.info("【%s%%】《%s》- %s %s", i['studySpeed'], i['courseName'], i['presidingTeacher'], i['termName'])
     logging.info("--------------------------------【加载完成】---------------------------")
-    time.sleep(random.uniform(1, 1.5))
+    if not dry_run:
+        time.sleep(random.uniform(1, 1.5))
     for i in course['rows']:
-        if i['studySpeed'] == 100:
+        if i['studySpeed'] == 100 and not dry_run:
             logging.info("进入课程：【%s】课程已刷进度 100 - 跳过", i['courseName'])
             continue
         else:
@@ -413,15 +489,19 @@ def start(session, jump_content):
         if any(s in i['courseName'] for s in jump_list):
             logger.info("\t匹配到过滤条件: %s - 跳过", i['courseName'])
             continue
-        time.sleep(random.uniform(1, 1.5))
+        if not dry_run:
+            time.sleep(random.uniform(1, 1.5))
         if i['isCriteria'] == 0:
             # 快速课程
             is_fast = True
-            process_fast_course(session, i, stats)
+            process_fast_course(session, i, stats, dry_run=dry_run)
         else:
             # 标准课程
             is_fast = False
-            process_standard_course(session, i, stats)
+            process_standard_course(session, i, stats, dry_run=dry_run)
+    if dry_run:
+        logger.info('只读检查结束：元数据有效 %s，未提交 %s，失败 %s；未写入学习进度。', stats['checked'], stats['skipped'], stats['failed'])
+        return stats
     logger.info("本次进度处理结束：请求成功 %s，未提交 %s，失败 %s", stats['submitted'], stats['skipped'], stats['failed'])
     if stats['skipped'] or stats['failed']:
         logger.warning("仍有资源未提交成功，请按上方提示检查元数据或接口错误后重试。")

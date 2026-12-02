@@ -2,7 +2,7 @@
 
 # 🚀 ZJY 助手 - 学习管理工具
 
-[![Stars](https://img.shields.io/github/stars/11273/zjy-work-answer?style=social)](https://github.com/11273/zjy-work-answer/stargazers) [![Python](https://img.shields.io/badge/Python-3.6+-blue.svg)](https://www.python.org/downloads/) [![License](https://img.shields.io/badge/License-学习使用-green.svg)]()
+[![Stars](https://img.shields.io/github/stars/11273/zjy-work-answer?style=social)](https://github.com/11273/zjy-work-answer/stargazers) [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/downloads/) [![License](https://img.shields.io/badge/License-学习使用-green.svg)]()
 
 **🎯 学习管理助手，帮助您更好地管理在线课程**
 
@@ -107,11 +107,14 @@ python StartWork.py
 
 ### 资源元数据与提交结果
 
-- 视频和音频使用平台元数据或转码服务返回的有效时长。时长未知时提示并跳过，学习记录不采用文件大小估算值或默认 30 / 600 秒。
+- 课程列表使用与官网一致的新接口并读取全部分页，包含迁移课程。快速课程从开课日读取历史活动，不受最近一年限制。
+- 视频和音频保留平台时长的小数秒。老音频的元数据和转码服务都返回零时，按官网播放器地址解析实际 MP3 音频文件（包括原格式为 WMA 的转码音频）；仍无法获取时长则提示并跳过，不采用文件大小估算值或默认 30 / 600 秒。
 - 文档使用平台页数或转码后的页面列表。转换未完成、页数无效或接口失败时提示并跳过，页数未知不会按 1 页提交；元数据就绪后可重新运行。
-- 快速课程接口遇到网络、HTTP、JSON 解析或业务错误时，最多再尝试一次标准接口；标准接口失败后计入失败项。
+- 标准课程与快速课程分别使用官网对应的保存接口。快速活动 ID 不能在标准课件接口中使用；接口失败计入失败项，提示重试，不跨接口重发。
 - 结束时分别显示进度请求成功、未提交和失败数量。完成度与平台学习时长分别统计，请按课程要求核对官网记录。
 - 缺少 tkinter 或没有可用显示器时，更新提示使用终端；非交互环境仅显示下载地址。
+
+只读检查：`python StartWork.py --check`。登录后核对课程目录、文档页数和音视频时长，包括已完成资源，不提交学习进度。需读取 MP3 文件时下载最多 50 MB，解析失败或超过限制则跳过。
 
 开发回归测试：`python -m unittest discover -s tests -v`，全部使用模拟响应，不登录账号、不写入真实学习记录。
 

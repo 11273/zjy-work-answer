@@ -108,7 +108,7 @@ def time_to_seconds(time_str):
     if len(parts) > 3 or any(not math.isfinite(value) or value < 0 for value in parts):
         return 0
     seconds = sum(value * 60 ** i for i, value in enumerate(reversed(parts)))
-    return int(seconds) if math.isfinite(seconds) else 0
+    return seconds if math.isfinite(seconds) else 0
 
 
 def seconds_to_time_str(seconds):

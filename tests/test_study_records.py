@@ -2,7 +2,7 @@ import base64
 import json
 import unittest
 from urllib.parse import unquote
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 from Crypto.Cipher import AES
@@ -50,8 +50,9 @@ class StudyTests(unittest.TestCase):
         self.session.post.side_effect = [response({'args': {'duration': '00:11:52.542'}}), response({'code': 200})]
         self.assertTrue(look_video.study_record(self.session, self.resource('video'), 'class'))
         payload = self.payload()
-        self.assertEqual((payload['actualNum'], payload['lastNum'], payload['totalNum']), (712, 712, 712))
+        self.assertEqual((payload['actualNum'], payload['lastNum'], payload['totalNum']), (712.542, 712.542, 712.542))
         self.assertEqual(payload['classId'], 'class')
+        self.assertIsInstance(payload['studyTime'], int)
         self.assertEqual(self.session.post.call_args.kwargs['url'], look_video.STU_PROCESS_CELL_LOG)
 
     def test_unknown_media_duration_never_submits_estimated_or_default_values(self):
@@ -96,7 +97,7 @@ class StudyTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.session.reset_mock()
                 self.assertTrue(look_video.study_record(self.session, self.resource(kind, **extra), 'class'))
-                self.assertEqual(self.payload()['totalNum'], 123)
+                self.assertEqual(self.payload()['totalNum'], 123.5 if extra.get('videoTime') else 123)
                 self.assertEqual(self.session.post.call_count, 1)
 
     def test_conversion_pending_or_failed_document_never_submits_one_page(self):
@@ -140,6 +141,56 @@ class StudyTests(unittest.TestCase):
         self.assertTrue(look_video.study_record(self.session, self.resource('img', fileUrl='invalid JSON'), 'class'))
         self.assertEqual(self.payload()['totalNum'], 1)
 
+    def test_read_only_check_validates_metadata_without_progress_posts_or_sleep(self):
+        self.assertTrue(look_video.study_record(self.session, self.resource('video', videoTime=111.64), 'class', dry_run=True))
+        self.session.post.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_zero_duration_audio_is_parsed_from_actual_mp3_without_login_headers(self):
+        audio = self.resource('audio', fileUrl={'duration': 0, 'url': 'ssykt/g@sample.mp3',
+                              'ossGenUrl': 'https://file.icve.com.cn/ssykt_gen/sample.mp3'})
+        self.session.post.return_value = response({'args': {'duration': '00:00:00'}})
+        download = MagicMock()
+        download.__enter__.return_value = download
+        download.headers = {}
+        # 100 MPEG-1 Layer III frames, 128 kbit/s, 44100 Hz.
+        download.iter_content.return_value = [bytes.fromhex('fffb9000') + bytes(413)] * 100
+        with patch.object(look_video.requests, 'get', return_value=download) as get:
+            seconds = look_video.get_media_duration_seconds(self.session, audio)
+        self.assertAlmostEqual(seconds, 2.61, delta=0.03)
+        self.assertEqual(get.call_args.args, ('https://file.icve.com.cn/ssykt_gen/sample.mp3/file.mp3',))
+        self.assertNotIn('Authorization', get.call_args.kwargs['headers'])
+        download.__exit__.assert_called_once()
+
+    def test_invalid_or_oversized_mp3_remains_unknown(self):
+        for content, size in [(b'<html>error</html>', '18'), (b'', str(51 * 1024 * 1024))]:
+            download = MagicMock()
+            download.__enter__.return_value = download
+            download.headers = {'Content-Length': size}
+            download.iter_content.return_value = [content]
+            with patch.object(look_video.requests, 'get', return_value=download):
+                self.assertIsNone(look_video.get_mp3_file_duration('https://example.invalid/audio.mp3'))
+            download.__exit__.assert_called_once()
+
+    def test_official_wma_metadata_uses_converted_mp3_as_the_browser_does(self):
+        info = self.resource('audio', fileUrl={'duration': 0, 'url': 'doc/g@legacy.wma',
+                             'ossGenUrl': 'https://file.icve.com.cn/file_gen_doc/legacy.wma'})
+        self.session.post.return_value = response({'args': {'duration': '00:00:00', 'type': 'wma'}})
+        with patch.object(look_video, 'get_mp3_file_duration', return_value=66.71673469387756) as parse:
+            self.assertAlmostEqual(look_video.get_media_duration_seconds(self.session, info), 66.716735, places=5)
+        parse.assert_called_once_with('https://file.icve.com.cn/file_gen_doc/legacy.wma/file.mp3')
+
+    def test_readonly_course_flow_visits_completed_resources_without_saving(self):
+        course = {'courseId': 'course', 'courseInfoId': 'info', 'classId': 'class', 'isCriteria': 1,
+                  'courseName': '课程', 'studySpeed': 100, 'presidingTeacher': '教师', 'termName': '学期'}
+        data = [[{'id': 'chapter', 'name': '章', 'speed': 100}],
+                [{'id': 'section', 'name': '节'}], [self.resource('video', videoTime=111.64, speed=100)]]
+        with patch.object(look_video, 'get_learnning_course_list', return_value={'rows': [course]}), \
+             patch.object(look_video, 'get_process_list', side_effect=data):
+            stats = look_video.start(self.session, None, dry_run=True)
+        self.assertEqual(stats, {'submitted': 0, 'skipped': 0, 'failed': 0, 'checked': 1})
+        self.session.post.assert_not_called()
+
     def test_assessments_and_discussions_are_not_submitted(self):
         for kind in ('作业', '测验', '考试', '讨论'):
             self.assertIsNone(look_video.study_record(self.session, self.resource(kind), 'class'))
@@ -166,42 +217,40 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(self.session.post.call_count, 1)
 
     def test_invalid_totals_are_rejected_at_the_submission_boundary(self):
-        for total in (None, 0, -1, True, '30'):
+        for total in (None, 0, -1, True, '30', float('nan'), float('inf')):
             self.assertIsNone(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', total))
         self.session.post.assert_not_called()
 
-    def test_fast_network_json_http_and_business_errors_retry_standard_once(self):
+    def test_fast_failures_never_use_incompatible_standard_resource_endpoint(self):
         for failure in (requests.ConnectionError('offline'), requests.Timeout('offline'),
                         response({'code': 500, 'msg': '不可用'}), response(None), response({'code': 200}, status=502)):
             with self.subTest(failure=type(failure).__name__):
                 look_video.is_fast = True
                 self.session.reset_mock()
-                self.session.post.side_effect = [failure, response({'code': 200, 'msg': '操作成功'})]
-                self.assertEqual(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60), '操作成功')
-                calls = self.session.post.call_args_list
-                self.assertEqual([call.kwargs['url'] for call in calls], [look_video.STU_PROCESS_CELL_LOG_FAST, look_video.STU_PROCESS_CELL_LOG])
-                self.assertTrue(all(call.kwargs['timeout'] == (10, 30) for call in calls))
-                self.assertEqual(calls[0].kwargs['json'], calls[1].kwargs['json'])
+                self.session.post.side_effect = [failure]
+                self.assertIsNone(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60))
+                self.assertEqual(self.session.post.call_count, 1)
+                call = self.session.post.call_args
+                self.assertEqual(call.kwargs['url'], look_video.STU_PROCESS_CELL_LOG_FAST)
                 self.assertEqual(self.payload()['type'], 1)
 
-    def test_fast_html_error_retries_standard(self):
+    def test_fast_html_response_is_a_failure_without_another_submission(self):
         look_video.is_fast = True
         failed = response(None)
         failed.json.side_effect = ValueError('HTML instead of JSON')
-        self.session.post.side_effect = [failed, response({'code': '200'})]
-        self.assertEqual(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60), '操作成功')
-        self.assertEqual(self.session.post.call_count, 2)
+        self.session.post.return_value = failed
+        self.assertIsNone(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60))
+        self.assertEqual(self.session.post.call_count, 1)
 
     def test_fast_success_does_not_duplicate_the_submission(self):
         look_video.is_fast = True
         self.assertEqual(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60), '操作成功')
         self.assertEqual(self.session.post.call_count, 1)
 
-    def test_two_failed_endpoints_stop_after_two_attempts(self):
-        look_video.is_fast = True
-        self.session.post.side_effect = [requests.ConnectionError('offline'), response({'code': 500, 'msg': '保存失败'})]
-        self.assertIsNone(look_video.stu_process_cell_log(self.session, 'course', 'class', 60, 'resource', 60))
-        self.assertEqual(self.session.post.call_count, 2)
+    def test_invalid_study_time_is_rejected_without_network_requests(self):
+        for seconds in (0, -1, None, True, float('inf'), float('nan')):
+            self.assertIsNone(look_video.stu_process_cell_log(self.session, 'course', 'class', seconds, 'resource', 60))
+        self.session.post.assert_not_called()
 
     def test_request_exception_does_not_expose_credentials(self):
         self.session.post.side_effect = requests.ConnectionError('https://example.invalid/?token=PRIVATE_TEST_TOKEN')
@@ -254,13 +303,45 @@ class StudyTests(unittest.TestCase):
 
 class MetadataTests(unittest.TestCase):
     def test_duration_formats(self):
-        for value, expected in [('00:11:52.542', 712), ('02:03.5', 123), ('123.5', 123), (123, 123)]:
+        for value, expected in [('00:11:52.542', 712.542), ('02:03.5', 123.5), ('123.5', 123.5), (123, 123)]:
             self.assertEqual(time_to_seconds(value), expected)
 
     def test_invalid_durations_are_zero_and_do_not_raise(self):
         for value in (None, '', -1, '01:-02:03', 'NaN', 'inf', '1e309', '1:2:3:4', True):
             with self.subTest(value=value):
                 self.assertEqual(time_to_seconds(value), 0)
+
+
+class CourseListTests(unittest.TestCase):
+    def test_current_official_list_reads_all_pages_including_migrated_courses(self):
+        session = Mock()
+        session.get.side_effect = [response({'code': 200, 'rows': [{'id': 'current'}], 'total': 2}),
+                                   response({'code': 200, 'rows': [{'id': 'migrated'}], 'total': 2})]
+        result = look_video.get_learnning_course_list(session)
+        self.assertEqual([r['id'] for r in result['rows']], ['current', 'migrated'])
+        self.assertTrue(session.get.call_args.kwargs['url'].endswith('/myCourseListNew'))
+        self.assertEqual(session.get.call_args.kwargs['params']['pageNum'], 2)
+
+    def test_repeated_pages_and_business_failure_are_errors(self):
+        for payload in ({'code': 401}, {'code': 200, 'rows': [{'id': 'same'}], 'total': 2}):
+            session = Mock()
+            session.get.return_value = response(payload)
+            with self.assertRaises(RuntimeError):
+                look_video.get_learnning_course_list(session)
+
+    def test_historical_fast_activities_are_queried_from_course_start(self):
+        session = Mock()
+        session.get.return_value = response({'code': 200, 'rows': [
+            {'dateStr': '2025-05-14', 'num': 19}], 'total': 1})
+        result = look_video.get_process_list_fast(session, 'course', 'info', 'class', '2025-05-14 20:44:16')
+        self.assertEqual(result['rows'][0]['num'], 19)
+        self.assertEqual(session.get.call_args.kwargs['params']['startDate'], '2025-05-14')
+
+    def test_missing_start_date_does_not_limit_query_to_last_year(self):
+        session = Mock()
+        session.get.return_value = response({'code': 200, 'rows': [], 'total': 0})
+        look_video.get_process_list_fast(session, 'course', 'info', 'class')
+        self.assertEqual(session.get.call_args.kwargs['params']['startDate'], '1970-01-01')
 
     def test_file_metadata_accepts_dict_json_and_direct_url(self):
         for value in ({'url': 'media'}, '{"url":"media"}'):

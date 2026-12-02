@@ -33,3 +33,14 @@ jobs:
           enable-cache: true
       - name: Run offline regression tests
         run: uv run --no-project --with-requirements requirements.txt python -m unittest discover -s tests -v
+      - name: Build native executable
+        if: matrix.python-version == '3.12.16'
+        env:
+          ZJY_BUILD_NAME: zjy-check
+        run: uv run --no-project --with-requirements requirements.txt --with pyinstaller==6.22.3 python -m PyInstaller --noconfirm --clean StartWork.spec
+      - name: Verify packaged command starts without login
+        if: matrix.python-version == '3.12.16'
+        shell: bash
+        run: |
+          ./dist/zjy-check --help
+          ./dist/zjy-check --self-test
