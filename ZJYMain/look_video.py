@@ -15,7 +15,8 @@ from urllib.parse import quote
 from Crypto.Cipher import AES
 from Crypto.Hash import MD5
 from Crypto.Util.Padding import pad
-from ZJYMain.audio_utils import calculate_audio_study_params, calculate_video_study_params, time_to_seconds
+from ZJYMain.audio_utils import time_to_seconds
+from ZJYMain.resources import ResourceUnavailable, file_metadata, metadata_duration, metadata_pages
 
 logging.basicConfig(
     level=logging.INFO,
@@ -126,6 +127,10 @@ def stu_process_cell_log(session, course_info_id, class_id, study_time, source_i
     :param total_num: 资源总页数 / 总时长
     :return: 服务端返回的提示信息，失败时返回 None
     """
+    valid_total = isinstance(total_num, int) and not isinstance(total_num, bool) and total_num > 0
+    if not course_info_id or not class_id or not source_id or not valid_total:
+        logging.error("提交参数缺少课程、班级、资源 ID 或有效资源总量")
+        return None
     data = {
         "courseInfoId": course_info_id,
         "classId": class_id,
@@ -148,30 +153,23 @@ def stu_process_cell_log(session, course_info_id, class_id, study_time, source_i
         return base64.b64encode(encrypted_data).decode()
 
     param = {"param": quote(encrypt_data(data))}
-    url = STU_PROCESS_CELL_LOG_FAST if is_fast else STU_PROCESS_CELL_LOG
-    result = None
-
-    try:
-        result = session.post(url=url, json=param, headers=headers)
-        resp = result.json()
-    except Exception as e:
-        logging.error("提交学习记录失败: %s (响应: %s)", e, getattr(result, 'text', ''))
-        return None
-
-    # 快速课程接口若不可用，降级走标准新接口再试一次
-    if resp.get('code') != 200 and is_fast:
-        logging.warning("快速课程接口提交失败(%s)，尝试标准接口", resp.get('msg'))
+    urls = [STU_PROCESS_CELL_LOG_FAST, STU_PROCESS_CELL_LOG] if is_fast else [STU_PROCESS_CELL_LOG]
+    for index, url in enumerate(urls):
         try:
-            result = session.post(url=STU_PROCESS_CELL_LOG, json=param, headers=headers)
+            result = session.post(url=url, json=param, headers=headers, timeout=(10, 30))
+            result.raise_for_status()
             resp = result.json()
-        except Exception as e:
-            logging.error("提交学习记录失败: %s (响应: %s)", e, getattr(result, 'text', ''))
-            return None
-
-    if resp.get('code') != 200:
-        logging.error("提交学习记录失败: %s", resp.get('msg'))
-
-    return resp.get('msg')
+            if isinstance(resp, dict) and resp.get('code') in (200, '200'):
+                return resp.get('msg') or '操作成功'
+            reason = (resp.get('msg') or '业务请求失败') if isinstance(resp, dict) else '响应格式错误'
+        except Exception as error:
+            # 异常文本或完整响应可能包含凭据，只记录异常类型。
+            reason = type(error).__name__
+        if index + 1 < len(urls):
+            logging.warning("快速课程接口提交失败(%s)，尝试标准接口", reason)
+        else:
+            logging.error("提交学习记录失败: %s", reason)
+    return None
 
 
 # 获取总页数
@@ -179,18 +177,19 @@ def get_url_pngs(session, file_url):
     """
     获取课件（pdf/ppt/doc）转换后的总页数。
 
-    文件未转换完成或接口异常时返回 0，由调用方降级处理。
+    文件未转换完成或接口异常时返回 0 表示未知，由调用方提示并跳过。
     """
     data = {'fileUrl': file_url}
     try:
         result = session.get(url=GET_URL_PNGS, params=data, headers=headers, timeout=30)
+        result.raise_for_status()
         resp = result.json()
     except Exception as e:
-        logging.warning("获取课件页数失败: %s", e)
+        logging.warning("获取课件页数失败: %s", type(e).__name__)
         return 0
 
-    if resp.get('code') != 200 or not resp.get('data'):
-        logging.warning("获取课件页数失败: %s", resp.get('msg'))
+    if not isinstance(resp, dict) or resp.get('code') not in (200, '200') or not isinstance(resp.get('data'), list):
+        logging.warning("获取课件页数失败：响应未包含有效的页面列表")
         return 0
 
     return len(resp['data'])
@@ -209,42 +208,35 @@ def get_video_time(session, file_url):
 
     try:
         result = session.post(url=GET_VIDEO_TIME.format(file_url), headers=headers, timeout=20)
-        content_type = result.headers.get('content-type', '')
-        if not result.ok or 'json' not in content_type.lower():
-            logging.warning(
-                "获取视频信息失败(HTTP %s, %s): %s",
-                result.status_code, content_type, file_url,
-            )
+        result.raise_for_status()
+        payload = result.json()
+        if not isinstance(payload, dict) or payload.get('code') not in (None, 200, '200'):
+            logging.warning("获取媒体信息失败：响应格式错误或业务请求失败")
             return None
-        return result.json()
+        return payload
     except Exception as e:
-        logging.warning("获取视频信息异常: %s (%s)", e, file_url)
+        logging.warning("获取媒体信息失败: %s", type(e).__name__)
         return None
 
 
-def get_video_duration_seconds(session, info):
-    """
-    获取视频总时长（秒）。
-
-    优先使用官方时长接口，接口不可用时根据文件大小估算。
-    """
-    file_url = ''
-    try:
-        file_url = json.loads(info['fileUrl'])['url']
-    except (KeyError, TypeError, ValueError):
-        pass
-
-    video_time = get_video_time(session, file_url)
-    if video_time:
-        duration = (video_time.get('args') or {}).get('duration')
-        seconds = time_to_seconds(duration)
+def get_media_duration_seconds(session, info):
+    """读取平台元数据或转码服务中的真实时长；未知时返回 None。"""
+    seconds = metadata_duration(info)
+    if seconds:
+        return seconds
+    metadata = file_metadata(info)
+    payload = get_video_time(session, metadata.get('url') or info.get('urlShort'))
+    args = payload.get('args') if isinstance(payload, dict) else None
+    if isinstance(args, dict):
+        seconds = time_to_seconds(args.get('duration'))
         if seconds > 0:
             return seconds
+    return None
 
-    # 降级：根据文件大小估算
-    params = calculate_video_study_params(info)
-    logging.info("\t\t\t\t使用文件大小估算视频时长: %s 秒", params['duration_seconds'])
-    return params['duration_seconds']
+
+def get_video_duration_seconds(session, info):
+    """兼容现有调用方，视频时长未知时返回 None。"""
+    return get_media_duration_seconds(session, info)
 
 
 def study_record(session, info, class_id):
@@ -254,70 +246,72 @@ def study_record(session, info, class_id):
     :param session: 已登录的 requests.Session
     :param info: 资源信息（课程目录叶子节点）
     :param class_id: 班级 ID
+    :return: True 表示请求成功，False 表示失败，None 表示未提交
     """
-    sleep_randint = random.randint(5, 10)
-    time.sleep(sleep_randint)
     name = info.get('name') or info.get('title')
-    file_type = info['fileType']
+    file_type = str(info.get('fileType') or '').strip().lower()
     course_id = info.get('id') or info.get('activityId')
-    course_info_id = info['courseInfoId']
-    file_url = json.loads(info['fileUrl'])['url'] if info.get('fileUrl') else ''
-    if file_type in ["img", "图文"]:
-        resp_result = stu_process_cell_log(
-            session, course_info_id, class_id, random.randint(12, 22), course_id, 1,
-        )
-        sleep_randint = random.randint(5, 10)
-        logging.info(
-            '\t\t\t\t\t\t学习课件中... 课程: %s 延时: %s 结果: %s',
-            name, sleep_randint, resp_result,
-        )
-        time.sleep(sleep_randint)
-    elif file_type in ["pdf", "ppt", "doc"]:
-        # 文件可能未转换完成或页数接口异常，此时默认按 1 页提交，避免此前 NoneType 报错
-        total_num = get_url_pngs(session, file_url) or 1
-        resp_result = stu_process_cell_log(
-            session, course_info_id, class_id, random.randint(12, 22), course_id, total_num,
-        )
-        sleep_randint = random.randint(5, 10)
-        logging.info(
-            '\t\t\t\t\t\t学习课件中... 课程: %s 延时: %s 结果: %s',
-            name, sleep_randint, resp_result,
-        )
-        time.sleep(sleep_randint)
-    elif file_type == "audio":
-        audio_params = calculate_audio_study_params(info)
-        study_time = audio_params['study_time']
-        duration_seconds = audio_params['duration_seconds']
-        resp_result = stu_process_cell_log(
-            session, course_info_id, class_id, study_time, course_id, duration_seconds,
-        )
-        logging.info(
-            '\t\t\t\t\t\t学习课件中... 课程: %s 学习时长: %s秒 延时: %s 结果: %s',
-            name, duration_seconds, sleep_randint, resp_result,
-        )
-        time.sleep(sleep_randint)
-    elif file_type == "video":
-        try:
-            total_seconds = get_video_duration_seconds(session, info)
-        except Exception as e:
-            logging.warning("获取视频时长失败，使用默认时长: %s", e)
-            total_seconds = 10 * 60
-        study_time = total_seconds + random.randint(12, 22)
-        resp_result = stu_process_cell_log(
-            session, course_info_id, class_id, study_time, course_id, total_seconds,
-        )
-        sleep_randint = random.randint(5, 10)
-        logging.info(
-            '\t\t\t\t\t\t学习课件中... 课程: %s 时长: %s秒 延时: %s 结果: %s',
-            name, total_seconds, sleep_randint, resp_result,
-        )
-        time.sleep(sleep_randint)
+    course_info_id = info.get('courseInfoId')
+    if not course_id or not course_info_id or not class_id:
+        logging.error("资源缺少课程、班级或资源 ID：%s", name)
+        return False
+    try:
+        if file_type in {'img', '图文', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'}:
+            total_num = 1
+            study_time = random.randint(12, 22)
+        elif file_type in {'pdf', 'ppt', 'pptx', 'doc', 'docx', 'xls', 'xlsx'}:
+            total_num = metadata_pages(info)
+            if total_num is None:
+                url = file_metadata(info).get('url')
+                total_num = get_url_pngs(session, url) if url else 0
+            if not total_num:
+                raise ResourceUnavailable('页数未知或课件尚未转换完成')
+            study_time = random.randint(12, 22)
+        elif file_type in {'video', 'mp4', 'avi', 'mov', 'wmv', 'mpg', 'mpeg', 'flv',
+                           'm4v', 'mkv', 'webm', 'audio', 'mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'wma'}:
+            total_num = get_media_duration_seconds(session, info)
+            if total_num is None:
+                raise ResourceUnavailable('平台未提供有效的音视频时长')
+            study_time = total_num + random.randint(12, 22)
+        else:
+            logging.info("跳过不支持的资源类型 %s：%s", file_type, name)
+            return None
+    except ResourceUnavailable as error:
+        logging.warning("跳过 %s：%s，本次不提交进度，待元数据就绪后重试", name, error)
+        return None
+
+    time.sleep(random.randint(5, 10))
+    message = stu_process_cell_log(session, course_info_id, class_id, study_time, course_id, total_num)
+    if message is None:
+        logging.error("资源进度提交失败：%s", name)
+        return False
+    logging.info("进度请求成功：%s | 资源总量 %s | 响应 %s；学习时长以平台记录为准", name, total_num, message)
+    time.sleep(random.randint(5, 10))
+    return True
+
+
+def _study_stats():
+    return {'submitted': 0, 'skipped': 0, 'failed': 0}
+
+
+def _process_resource(session, info, class_id, stats):
+    try:
+        result = study_record(session, info, class_id)
+    except Exception as error:
+        logging.error("处理资源失败: %s", type(error).__name__)
+        stats['failed'] += 1
+        return
+    if result is True:
+        stats['submitted'] += 1
+    elif result is None:
+        stats['skipped'] += 1
     else:
-        logging.info("\t\t\t\t\t\t文件类型不支持请提交反馈进行适配: %s, 课程: %s", file_type, name)
+        stats['failed'] += 1
 
 
-def process_standard_course(session, i):
+def process_standard_course(session, i, stats=None):
     """处理标准课程"""
+    stats = stats if stats is not None else _study_stats()
     # 一级目录
     moduleList1 = get_process_list(session, i['courseId'], i['courseInfoId'], i['classId'], 0, 1)
 
@@ -347,11 +341,8 @@ def process_standard_course(session, i):
                         logging.info("\t\t\t\t\t%s 课程已刷进度 100%", m['name'])
                         continue
                     # 将信息拿去刷课
-                    try:
-                        study_record(session, m, i['classId'])
-                    except Exception as e:
-                        logging.error("错误跳过: %s", e)
-                        # 四级目录(最终)
+                    _process_resource(session, m, i['classId'], stats)
+                # 四级目录(最终)
                 else:
                     for n in m.get('children', []):
                         # time.sleep(random.uniform(1, 1.5))
@@ -361,14 +352,13 @@ def process_standard_course(session, i):
                             continue
                         # 将信息拿去刷课
 
-                        try:
-                            study_record(session, n, i['classId'])
-                        except Exception as e:
-                            logging.error("错误跳过: %s", e)
+                        _process_resource(session, n, i['classId'], stats)
+    return stats
 
 
-def process_fast_course(session, i):
+def process_fast_course(session, i, stats=None):
     """处理快速课程"""
+    stats = stats if stats is not None else _study_stats()
     moduleList1 = get_process_list_fast(session, i['courseId'], i['courseInfoId'], i['classId'])
     for k in moduleList1.get('rows', []):
         # time.sleep(random.uniform(0.5, 1))
@@ -387,14 +377,13 @@ def process_fast_course(session, i):
                 logging.info("\t\t\t\t\t%s 课程已刷进度 100%", m['title'])
                 continue
             # 将信息拿去刷课
-            try:
-                study_record(session, m, i['classId'])
-            except Exception as e:
-                logging.error("错误跳过: %s", e)
+            _process_resource(session, m, i['classId'], stats)
+    return stats
 
 
 def start(session, jump_content):
     global is_fast
+    stats = _study_stats()
     separator = "*" * 40
     logger.info(separator)
     logger.info(f"运行信息")
@@ -428,8 +417,13 @@ def start(session, jump_content):
         if i['isCriteria'] == 0:
             # 快速课程
             is_fast = True
-            process_fast_course(session, i)
+            process_fast_course(session, i, stats)
         else:
             # 标准课程
             is_fast = False
-            process_standard_course(session, i)
+            process_standard_course(session, i, stats)
+    logger.info("本次进度处理结束：请求成功 %s，未提交 %s，失败 %s", stats['submitted'], stats['skipped'], stats['failed'])
+    if stats['skipped'] or stats['failed']:
+        logger.warning("仍有资源未提交成功，请按上方提示检查元数据或接口错误后重试。")
+    logger.info("进度请求成功不代表学习时长达标，学习时长以平台记录和课程要求为准。")
+    return stats

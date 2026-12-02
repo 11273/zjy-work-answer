@@ -11,6 +11,7 @@
 
 import json
 import logging
+import math
 import random
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 def infer_audio_duration(file_size_bytes):
     """
-    根据音频文件大小推断时长（秒）
+    根据音频文件大小推断时长（秒），仅作估算工具，不用于学习记录提交
 
     规则：
     - 使用64kbps低码率计算，确保时长充足
@@ -49,7 +50,7 @@ def infer_video_duration(file_size_bytes):
     - 增加10%缓冲时间
     - 限制在30秒到7200秒（2小时）之间
 
-    当官方时长接口（upload.icve.com.cn/xxx/status）不可用时作为降级方案。
+    仅作估算工具使用，学习记录提交不采用估算时长。
 
     参数：
         file_size_bytes: 文件大小，单位字节
@@ -104,10 +105,10 @@ def time_to_seconds(time_str):
     except (TypeError, ValueError):
         return 0
 
-    if len(parts) > 3:
+    if len(parts) > 3 or any(not math.isfinite(value) or value < 0 for value in parts):
         return 0
-
-    return int(sum(value * 60 ** i for i, value in enumerate(reversed(parts))))
+    seconds = sum(value * 60 ** i for i, value in enumerate(reversed(parts)))
+    return int(seconds) if math.isfinite(seconds) else 0
 
 
 def seconds_to_time_str(seconds):
@@ -153,7 +154,7 @@ def parse_audio_file_info(audio_info):
 
 def calculate_audio_study_params(audio_info):
     """
-    计算音频学习参数
+    兼容旧调用的音频估算工具；当前学习记录提交不调用此函数
 
     参数：
         audio_info: 音频信息字典
@@ -185,7 +186,7 @@ def calculate_audio_study_params(audio_info):
 
 def calculate_video_study_params(video_info):
     """
-    计算视频学习参数（按文件大小估算时长，作为官方接口的降级方案）
+    兼容旧调用的估算工具；当前学习记录提交不调用此函数
 
     参数：
         video_info: 视频信息字典
