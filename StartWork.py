@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 APP_VERSION = "dev" if "TAG_NAME" in "${TAG_NAME}" else "${TAG_NAME}"
 
 def main(argv=None):
+    # Windows 重定向到管道时可能使用 cp1252，中文帮助和日志需显式使用 UTF-8。
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description='职教云课程学习管理')
     parser.add_argument('--check', action='store_true', help='只读检查课程、资源页数与时长，不提交学习进度')
     parser.add_argument('--self-test', action='store_true', help=argparse.SUPPRESS)
